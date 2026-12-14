@@ -50,7 +50,8 @@ def _serving_mock():
             "action_space": "joint_position",
         }
     )
-    serving.infer = AsyncMock(return_value=[0.0])
+    serving.infer_result = AsyncMock()
+    serving._extract_actions.return_value = [0.0]
     serving.close_sessions = AsyncMock()
     return serving
 
@@ -246,7 +247,7 @@ def test_handle_connection_returns_structured_error_for_invalid_payload(monkeypa
     assert websocket.sent_bytes[1] == {"type": "error", "message": "Invalid request payload"}
     assert "traceback" not in str(websocket.sent_bytes[1]).lower()
     assert websocket.sent_texts == []
-    serving.infer.assert_not_called()
+    serving.infer_result.assert_not_called()
     serving.reset.assert_not_called()
 
 
@@ -266,7 +267,7 @@ def test_handle_connection_rejects_oversized_payload(monkeypatch):
     asyncio.run(connection.handle_connection())
 
     assert websocket.sent_bytes[1] == {"type": "error", "message": "Invalid request payload"}
-    serving.infer.assert_not_called()
+    serving.infer_result.assert_not_called()
     serving.reset.assert_not_called()
 
 
@@ -285,7 +286,7 @@ def test_handle_connection_returns_structured_error_for_infer_exception(monkeypa
         ]
     )
     serving = _serving_mock()
-    serving.infer = AsyncMock(side_effect=RuntimeError("secret traceback text"))
+    serving.infer_result = AsyncMock(side_effect=RuntimeError("secret traceback text"))
     connection = openpi_connection.RobotRealtimeConnection(websocket, serving)
 
     asyncio.run(connection.handle_connection())
@@ -293,8 +294,8 @@ def test_handle_connection_returns_structured_error_for_infer_exception(monkeypa
     assert websocket.sent_bytes[1] == {"type": "error", "message": "Internal inference error"}
     assert "secret traceback text" not in str(websocket.sent_bytes[1])
     assert websocket.sent_texts == []
-    serving.infer.assert_awaited_once()
-    call = serving.infer.await_args
+    serving.infer_result.assert_awaited_once()
+    call = serving.infer_result.await_args
     assert call is not None
     assert call.args == ({"prompt": "pick up the object", "session_id": "episode"},)
     assert call.kwargs["session_id"].endswith(":episode") and call.kwargs["reset"]
@@ -332,7 +333,7 @@ def test_handle_connection_closes_websocket_on_idle_timeout(monkeypatch):
     assert websocket.sent_bytes[0]["action_space"] == "joint_position"
     assert websocket.closed is True
     assert websocket.sent_texts == []
-    serving.infer.assert_not_called()
+    serving.infer_result.assert_not_called()
 
 
 def test_handle_connection_can_disable_idle_timeout(monkeypatch):
@@ -355,7 +356,7 @@ def test_handle_connection_can_disable_idle_timeout(monkeypatch):
 
     assert websocket.accepted is True
     assert websocket.closed is False
-    serving.infer.assert_not_called()
+    serving.infer_result.assert_not_called()
 
 
 def test_handle_connection_keeps_session_state_per_websocket(monkeypatch):
@@ -385,7 +386,7 @@ def test_handle_connection_keeps_session_state_per_websocket(monkeypatch):
     asyncio.run(openpi_connection.RobotRealtimeConnection(websocket_a, serving).handle_connection())
     asyncio.run(openpi_connection.RobotRealtimeConnection(websocket_b, serving).handle_connection())
 
-    calls = serving.infer.await_args_list
+    calls = serving.infer_result.await_args_list
     assert {**calls[0].kwargs, "session_id": calls[0].kwargs["session_id"].split(":", 1)[-1]} == {
         "session_id": "session-a",
         "reset": True,
@@ -419,7 +420,7 @@ def test_handle_connection_keeps_interleaved_parallel_session_state(monkeypatch)
 
     assert [
         {**call.kwargs, "session_id": call.kwargs["session_id"].split(":", 1)[-1]}
-        for call in serving.infer.await_args_list
+        for call in serving.infer_result.await_args_list
     ] == [
         {"session_id": "session-a", "reset": True},
         {"session_id": "session-b", "reset": True},
@@ -459,7 +460,7 @@ def test_handle_connection_bounds_tracked_sessions_without_resetting_live_ones(m
     assert len(connection._seen_sessions) <= 8
 
     resets_by_session: dict[str, list[bool]] = {}
-    for call in serving.infer.await_args_list:
+    for call in serving.infer_result.await_args_list:
         resets_by_session.setdefault(call.kwargs["session_id"].split(":", 1)[-1], []).append(call.kwargs["reset"])
 
     # Each new episode resets exactly once, on its first observation.
@@ -490,7 +491,7 @@ def test_handle_connection_reset_endpoint_resets_next_infer(monkeypatch):
 
     asyncio.run(openpi_connection.RobotRealtimeConnection(websocket, serving).handle_connection())
 
-    assert [call.kwargs["reset"] for call in serving.infer.await_args_list] == [True, True]
+    assert [call.kwargs["reset"] for call in serving.infer_result.await_args_list] == [True, True]
     serving.reset.assert_called_once_with({})
     assert websocket.sent_bytes[2] == {"status": "reset successful"}
     assert websocket.sent_texts == []
@@ -540,7 +541,7 @@ def test_optional_session_id_retains_current_episode():
         + [{"type": "websocket.disconnect"}]
     )
     asyncio.run(openpi_connection.RobotRealtimeConnection(socket, serving, idle_timeout=None).handle_connection())
-    ids = [call.kwargs["session_id"] for call in serving.infer.await_args_list]
+    ids = [call.kwargs["session_id"] for call in serving.infer_result.await_args_list]
     assert ids[0] == ids[1] and ids[2] != ids[0] and ids[2].endswith(":default")
 
 

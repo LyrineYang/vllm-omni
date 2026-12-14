@@ -458,6 +458,50 @@ def test_infer_yields_event_loop_while_engine_is_running():
     assert asyncio.run(run_test()) >= 2
 
 
+def test_rejected_observation_preserves_openpi_session_state(monkeypatch):
+    monkeypatch.setattr(openpi_connection, "MAX_TRACKED_SESSIONS", 1)
+    engine = RecordingEngine()
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(engine)
+    app = FastAPI()
+
+    @app.websocket("/policy")
+    async def policy(websocket: WebSocket):
+        await openpi_connection.RobotRealtimeConnection(websocket, serving).handle_connection()
+
+    with TestClient(app) as client, client.websocket_connect("/policy") as ws:
+        assert openpi_connection._unpack(ws.receive_bytes())["needs_session_id"] is True
+
+        def observe(obs):
+            ws.send_bytes(openpi_connection._pack(obs))
+            return openpi_connection._unpack(ws.receive_bytes())
+
+        assert observe({"session_id": "a", "sampling_params": {"n": 0}})["type"] == "error"
+        observe({"session_id": "a"})
+        assert observe({"session_id": "b", "sampling_params": {"n": 0}})["type"] == "error"
+        observe({})
+        observe({"session_id": "a"})
+
+    requests = [call["sampling_params_list"][0].extra_args for call in engine.generate_calls]
+    assert [req["reset"] for req in requests] == [True, False, False]
+    assert all(req["session_id"].endswith(":a") for req in requests)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("reset", [True, False])
+def test_failed_openpi_inference_releases_only_new_sessions(mocker, reset, error):
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(RecordingEngine())
+    mocker.patch.object(serving.engine_client, "generate", side_effect=error)
+    drop = mocker.spy(serving, "drop_session")
+
+    with pytest.raises(error):
+        asyncio.run(serving.infer({}, session_id="a", reset=reset))
+
+    if reset:
+        drop.assert_called_once_with("a")
+    else:
+        drop.assert_not_called()
+
+
 def test_two_websocket_clients_with_identical_session_ids_are_isolated(monkeypatch):
     monkeypatch.setattr(openpi_connection, "_pack", _json_pack)
     monkeypatch.setattr(openpi_connection, "_unpack", _json_unpack)
@@ -638,13 +682,15 @@ def test_infer_rejects_an_invalid_n(n):
     assert not engine.generate_calls
 
 
-def test_single_stage_policy_rejects_n():
-    engine = MultiStageEngine(model_config={"policy_server_config": TEST_POLICY_SERVER_CONFIG})
+@pytest.mark.parametrize("reset", [True, False])
+def test_single_stage_policy_rejects_n(reset):
+    config = {**TEST_POLICY_SERVER_CONFIG, "supports_close_session": True}
+    engine = MultiStageEngine(model_config={"policy_server_config": config})
     engine.stage_configs = [SimpleNamespace(stage_type="diffusion")]
     serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=engine)
 
     with pytest.raises(ValueError, match="multi-stage"):
-        asyncio.run(serving.infer({"sampling_params": {"n": 2}}, session_id="s", reset=False))
+        asyncio.run(serving.infer({"sampling_params": {"n": 2}}, session_id="s", reset=reset))
     assert not engine.generate_calls
 
 

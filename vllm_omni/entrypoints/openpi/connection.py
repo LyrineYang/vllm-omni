@@ -23,6 +23,7 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 from vllm.logger import init_logger
 
+from vllm_omni.entrypoints.openpi.action_contract import ActionOutput
 from vllm_omni.entrypoints.openpi.serving import (
     ServingRealtimeRobotOpenPI,
 )
@@ -71,17 +72,16 @@ class RobotRealtimeConnection:
         self._current_session_id = None
         self._seen_sessions.clear()
 
-    async def _mark_session_seen(self, session_id: str) -> bool:
-        """Record ``session_id``; return True when it is the first sighting.
+    async def _infer(self, obs: dict[str, Any], session_id: str) -> ActionOutput:
+        result = await self.serving.infer_result(
+            obs, session_id=session_id, reset=session_id not in self._seen_sessions
+        )
 
-        A session's first observation is the one that carries ``reset`` to the
-        policy, so this needs per-session memory.
-        """
-        if session_id in self._seen_sessions:
-            self._seen_sessions.move_to_end(session_id)
-            return False
-
+        if self._current_session_id is not None and session_id != self._current_session_id:
+            logger.info("Robot OpenPI session changed %s -> %s", self._current_session_id, session_id)
+        self._current_session_id = session_id
         self._seen_sessions[session_id] = None
+        self._seen_sessions.move_to_end(session_id)
         if len(self._seen_sessions) > MAX_TRACKED_SESSIONS:
             evicted, _ = self._seen_sessions.popitem(last=False)
             await self.serving.close_sessions([evicted])
@@ -90,7 +90,7 @@ class RobotRealtimeConnection:
                 MAX_TRACKED_SESSIONS,
                 evicted,
             )
-        return True
+        return self.serving._extract_actions(result)
 
     async def _send_error(self, message: str) -> None:
         await self.websocket.send_bytes(_pack({"type": "error", "message": message}))
@@ -167,19 +167,7 @@ class RobotRealtimeConnection:
                             if raw_id
                             else (self._current_session_id or self._session_prefix + "default")
                         )
-                        if session_id != self._current_session_id:
-                            if self._current_session_id is not None:
-                                logger.info(
-                                    "Robot OpenPI session changed %s -> %s",
-                                    self._current_session_id,
-                                    session_id,
-                                )
-                            self._current_session_id = session_id
-
-                        reset = await self._mark_session_seen(session_id)
-                        actions = await await_policy(
-                            self.serving.infer(obs, session_id=session_id, reset=reset), receive, self.websocket
-                        )
+                        actions = await await_policy(self._infer(obs, session_id), receive, self.websocket)
                         await self.websocket.send_bytes(_pack(actions))
                 except WebSocketDisconnect:
                     break

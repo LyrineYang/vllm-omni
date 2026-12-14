@@ -228,10 +228,13 @@ class ServingRealtimeRobotOpenPI:
 
     async def infer(self, obs: dict, *, session_id: str, reset: bool) -> ActionOutput:
         """raw obs → engine → actions."""
-        # Build request, run inference through AsyncOmni
+        return self._extract_actions(await self.infer_result(obs, session_id=session_id, reset=reset))
+
+    async def infer_result(self, obs: dict, *, session_id: str, reset: bool) -> OmniRequestOutput:
+        """Run an observation before validating the returned actions."""
         num_samples = _num_samples(obs)
         request = self.build_request(obs, session_id=session_id, reset=reset)
-        return self._extract_actions(await self.generate_result(request, num_samples))
+        return await self.generate_result(request, num_samples)
 
     async def generate_result(self, request: OmniDiffusionRequest, num_samples: int = 1) -> OmniRequestOutput:
         """Run a robot request while preserving model-owned structured outputs.
@@ -239,22 +242,28 @@ class ServingRealtimeRobotOpenPI:
         ``num_samples`` is the observation's ``sampling_params.n`` (OpenPI); session
         transports that never sample more than once leave it at 1.
         """
+        sampling_params_list = self._stage_sampling_params_list(request.sampling_params, num_samples)
         result = None
         # OpenPI policy serving is one request -> one action reply. AsyncOmni
         # exposes an async iterator, so consume it to completion and use the
         # final output, matching other non-streaming OpenAI serving paths. A
         # multi-stage policy may also return earlier stages' outputs (for
         # example reasoning text); the reply comes from the one with actions.
-        async for output in self.engine_client.generate(
-            prompt=request.prompt,
-            request_id=request.request_id,
-            sampling_params_list=self._stage_sampling_params_list(request.sampling_params, num_samples),
-        ):
-            if result is None or _has_actions(output) or not _has_actions(result):
-                result = output
-        if result is None:
-            raise RuntimeError("Robot OpenPI request produced no output.")
-
+        try:
+            async for output in self.engine_client.generate(
+                prompt=request.prompt,
+                request_id=request.request_id,
+                sampling_params_list=sampling_params_list,
+            ):
+                if result is None or _has_actions(output) or not _has_actions(result):
+                    result = output
+            if result is None:
+                raise RuntimeError("Robot OpenPI request produced no output.")
+        except (Exception, asyncio.CancelledError):
+            extra = request.sampling_params.extra_args
+            if extra.get("reset"):
+                await self.close_sessions([extra["session_id"]])
+            raise
         return result
 
     def _stage_sampling_params_list(
